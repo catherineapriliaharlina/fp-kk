@@ -19,7 +19,7 @@ def load_housing_data(
 
     df = pd.read_csv(data_path)
 
-    # Hapus kolom index sisa ekspor CSV jika ada
+    # Buang kolom index sisa ekspor CSV jika ada
     drop_cols = [col for col in df.columns if col.startswith("Unnamed:")]
     if drop_cols:
         df = df.drop(columns=drop_cols)
@@ -43,7 +43,7 @@ def load_housing_data(
 
 
 def run_basic_eda(X_train: pd.DataFrame, y_train: pd.Series) -> pd.DataFrame:
-    """Menampilkan EDA dasar pada data train (missing, skew, korelasi target, rasio outlier IQR)."""
+    """Menampilkan EDA dasar pada data train (missing, skew, korelasi target, outlier IQR)."""
     q1 = X_train.quantile(0.25)
     q3 = X_train.quantile(0.75)
     iqr = q3 - q1
