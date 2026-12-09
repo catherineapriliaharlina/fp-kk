@@ -1,0 +1,215 @@
+from pathlib import Path
+import pandas as pd
+from sklearn.decomposition import PCA
+from sklearn.model_selection import KFold, cross_val_score
+from sklearn.neighbors import KNeighborsRegressor
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import RobustScaler
+
+from data_loader import compute_metrics, load_housing_data, run_basic_eda
+
+
+# ==========================================
+# 1. PENGATURAN EKSPERIMEN (SESUAIKAN TIM)
+# ==========================================
+DATA_FILENAME = "california_housing_price_log_transformed.csv"
+TEST_SIZE = 0.2
+RANDOM_STATE = 42
+N_NEIGHBORS = 5
+
+# Kandidat seleksi fitur manual (silakan tambah/ubah sesuai analisis EDA & diskusi tim)
+CANDIDATE_FEATURE_SETS = {
+    "FS_Top5_Geo_Inc_Rooms": ["MedInc", "Latitude", "Longitude", "AveRooms", "HouseAge"],
+    "FS_Top6_Tanpa_AveBedrms_Pop": [
+        "MedInc", "Latitude", "Longitude", "AveRooms", "AveOccup", "HouseAge"
+    ],
+    "FS_Geo_Dan_Income": ["MedInc", "Latitude", "Longitude"],
+}
+
+# Jika ingin mengunci jumlah komponen PCA tertentu, isi angka (misal 3 atau 5).
+# Jika None, otomatis memilih jumlah komponen dengan 5-Fold CV RMSE terbaik.
+FIXED_PCA_COMPONENTS = None
+
+
+def main():
+    X_train, X_test, y_train, y_test, feature_cols = load_housing_data(
+        filename=DATA_FILENAME,
+        test_size=TEST_SIZE,
+        random_state=RANDOM_STATE,
+    )
+
+    print(f"Dataset aktif : {DATA_FILENAME}")
+    print(f"Fitur tersedia: {feature_cols}\n")
+
+    # Jalankan EDA dasar di train set
+    run_basic_eda(X_train, y_train)
+
+    cv = KFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
+    results = []
+
+    # ------------------------------------------
+    # A. BASELINE KNN + ROBUST SCALER
+    # ------------------------------------------
+    baseline_pipe = Pipeline([
+        ("scaler", RobustScaler()),
+        ("knn", KNeighborsRegressor(n_neighbors=N_NEIGHBORS)),
+    ])
+
+    cv_rmse_base = -cross_val_score(
+        baseline_pipe,
+        X_train,
+        y_train,
+        scoring="neg_root_mean_squared_error",
+        cv=cv,
+    ).mean()
+
+    baseline_pipe.fit(X_train, y_train)
+    pred_base = baseline_pipe.predict(X_test)
+    test_base = compute_metrics(y_test, pred_base)
+
+    print("=== [A] BASELINE KNN (ALL FEATURES + ROBUST SCALER) ===")
+    print(f"5-Fold CV Train RMSE : {cv_rmse_base:.4f}")
+    print(
+        f"Test RMSE / MAE / MSE: "
+        f"{test_base['RMSE']:.4f} / {test_base['MAE']:.4f} / {test_base['MSE']:.4f}\n"
+    )
+
+    results.append({
+        "Skenario_Bagian": "Baseline KNN (All Features)",
+        "Detail_Konfigurasi": f"K={N_NEIGHBORS}, RobustScaler, {len(feature_cols)} fitur",
+        "CV_5Fold_Train_RMSE": cv_rmse_base,
+        "Test_RMSE": test_base["RMSE"],
+        "Test_MAE": test_base["MAE"],
+        "Test_MSE": test_base["MSE"],
+    })
+
+    # ------------------------------------------
+    # B. FEATURE SELECTION MANUAL + 5-FOLD CV
+    # ------------------------------------------
+    print("=== [B] FEATURE SELECTION MANUAL (5-FOLD CV DI TRAIN) ===")
+    best_fs_name = None
+    best_fs_features = None
+    best_fs_cv_rmse = float("inf")
+
+    for name, cols in CANDIDATE_FEATURE_SETS.items():
+        # Pastikan hanya kolom yang valid
+        valid_cols = [c for c in cols if c in X_train.columns]
+        fs_pipe = Pipeline([
+            ("scaler", RobustScaler()),
+            ("knn", KNeighborsRegressor(n_neighbors=N_NEIGHBORS)),
+        ])
+        cv_rmse = -cross_val_score(
+            fs_pipe,
+            X_train[valid_cols],
+            y_train,
+            scoring="neg_root_mean_squared_error",
+            cv=cv,
+        ).mean()
+        print(f"- {name} ({len(valid_cols)} fitur): 5-Fold CV RMSE = {cv_rmse:.4f}")
+
+        if cv_rmse < best_fs_cv_rmse:
+            best_fs_cv_rmse = cv_rmse
+            best_fs_name = name
+            best_fs_features = valid_cols
+
+    best_fs_pipe = Pipeline([
+        ("scaler", RobustScaler()),
+        ("knn", KNeighborsRegressor(n_neighbors=N_NEIGHBORS)),
+    ])
+    best_fs_pipe.fit(X_train[best_fs_features], y_train)
+    pred_fs = best_fs_pipe.predict(X_test[best_fs_features])
+    test_fs = compute_metrics(y_test, pred_fs)
+
+    print(f"\nTerbaik FS: {best_fs_name} -> {best_fs_features}")
+    print(
+        f"Test RMSE / MAE / MSE: "
+        f"{test_fs['RMSE']:.4f} / {test_fs['MAE']:.4f} / {test_fs['MSE']:.4f}\n"
+    )
+
+    results.append({
+        "Skenario_Bagian": f"Feature Selection Manual ({best_fs_name})",
+        "Detail_Konfigurasi": f"Fitur: {', '.join(best_fs_features)}",
+        "CV_5Fold_Train_RMSE": best_fs_cv_rmse,
+        "Test_RMSE": test_fs["RMSE"],
+        "Test_MAE": test_fs["MAE"],
+        "Test_MSE": test_fs["MSE"],
+    })
+
+    # ------------------------------------------
+    # C. PCA + 5-FOLD CV + ROBUST SCALER
+    # ------------------------------------------
+    print("=== [C] PCA + ROBUST SCALER (5-FOLD CV DI TRAIN) ===")
+    pca_cv_records = []
+    for n_comp in range(1, X_train.shape[1] + 1):
+        pca_pipe = Pipeline([
+            ("scaler", RobustScaler()),
+            ("pca", PCA(n_components=n_comp, random_state=RANDOM_STATE)),
+            ("knn", KNeighborsRegressor(n_neighbors=N_NEIGHBORS)),
+        ])
+        cv_rmse = -cross_val_score(
+            pca_pipe,
+            X_train,
+            y_train,
+            scoring="neg_root_mean_squared_error",
+            cv=cv,
+        ).mean()
+        pca_cv_records.append({"n_components": n_comp, "CV_RMSE": cv_rmse})
+        print(f"- n_components = {n_comp}: 5-Fold CV RMSE = {cv_rmse:.4f}")
+
+    pca_cv_df = pd.DataFrame(pca_cv_records)
+    best_auto_comp = int(pca_cv_df.sort_values("CV_RMSE").iloc[0]["n_components"])
+    chosen_comp = (
+        FIXED_PCA_COMPONENTS if FIXED_PCA_COMPONENTS is not None else best_auto_comp
+    )
+
+    final_pca_pipe = Pipeline([
+        ("scaler", RobustScaler()),
+        ("pca", PCA(n_components=chosen_comp, random_state=RANDOM_STATE)),
+        ("knn", KNeighborsRegressor(n_neighbors=N_NEIGHBORS)),
+    ])
+    final_pca_pipe.fit(X_train, y_train)
+    pred_pca = final_pca_pipe.predict(X_test)
+    test_pca = compute_metrics(y_test, pred_pca)
+
+    best_pca_cv_rmse = float(
+        pca_cv_df.loc[pca_cv_df["n_components"] == chosen_comp, "CV_RMSE"].iloc[0]
+    )
+    explained_var = float(
+        final_pca_pipe.named_steps["pca"].explained_variance_ratio_.sum()
+    )
+
+    print(
+        f"\nPCA Terpilih: n_components = {chosen_comp} "
+        f"(Explained Variance = {explained_var:.2%})"
+    )
+    print(
+        f"Test RMSE / MAE / MSE: "
+        f"{test_pca['RMSE']:.4f} / {test_pca['MAE']:.4f} / {test_pca['MSE']:.4f}\n"
+    )
+
+    results.append({
+        "Skenario_Bagian": f"PCA + KNN (n_components={chosen_comp})",
+        "Detail_Konfigurasi": f"RobustScaler + PCA({chosen_comp}), ExpVar={explained_var:.2%}",
+        "CV_5Fold_Train_RMSE": best_pca_cv_rmse,
+        "Test_RMSE": test_pca["RMSE"],
+        "Test_MAE": test_pca["MAE"],
+        "Test_MSE": test_pca["MSE"],
+    })
+
+    # ------------------------------------------
+    # D. SIMPAN RINGKASAN HASIL
+    # ------------------------------------------
+    out_dir = Path(__file__).resolve().parent.parent / "outputs"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_csv = out_dir / "skenario1_ringkasan.csv"
+
+    summary_df = pd.DataFrame(results)
+    summary_df.to_csv(out_csv, index=False)
+
+    print("=== RINGKASAN AKHIR SKENARIO 1 ===")
+    print(summary_df.to_string(index=False))
+    print(f"\nHasil tersimpan ke: {out_csv}")
+
+
+if __name__ == "__main__":
+    main()
