@@ -19,7 +19,7 @@ def load_housing_data(
 
     df = pd.read_csv(data_path)
 
-    # Buang kolom index sisa ekspor CSV jika ada
+    # Hapus kolom index sisa ekspor CSV jika ada
     drop_cols = [col for col in df.columns if col.startswith("Unnamed:")]
     if drop_cols:
         df = df.drop(columns=drop_cols)

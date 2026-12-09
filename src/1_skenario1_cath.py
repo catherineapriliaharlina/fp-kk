@@ -21,15 +21,15 @@ N_NEIGHBORS = 5
 
 # Kandidat seleksi fitur manual (silakan tambah/ubah sesuai hasil ranking & diskusi tim)
 CANDIDATE_FEATURE_SETS = {
-    "FS_Top5_Manual": ["MedInc", "Latitude", "Longitude", "AveRooms", "HouseAge"],
+    "FS_Geo_Income": ["MedInc", "Latitude", "Longitude"],
     "FS_Top6_Manual": [
         "MedInc", "Latitude", "Longitude", "AveRooms", "AveOccup", "HouseAge"
     ],
-    "FS_Geo_Income": ["MedInc", "Latitude", "Longitude"],
+    "FS_Top5_Manual": ["MedInc", "Latitude", "Longitude", "AveRooms", "HouseAge"],
 }
 
-# Jika ingin mengunci jumlah komponen PCA tertentu, isi angka (misal 3 atau 5).
-# Jika None, otomatis memilih jumlah komponen dengan 5-Fold CV RMSE terbaik.
+# Jika ingin mengunci jumlah komponen PCA tertentu, isi angka (misal 3 atau 7).
+# Jika None, otomatis memilih jumlah komponen reduksi terbaik (1 s/d jumlah_fitur - 1).
 FIXED_PCA_COMPONENTS = None
 
 # Jumlah komponen pembanding tambahan (misal 3 untuk ruang laten 3D)
@@ -67,7 +67,8 @@ def main():
     print(ranking_df.round(4).to_string(), "\n")
 
     cv = KFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
-    results = []
+    summary_rows = []
+    detail_rows = []
 
     # ------------------------------------------
     # 1. BASELINE KNN + ROBUST SCALER
@@ -96,14 +97,16 @@ def main():
         f"{test_base['RMSE']:.4f} / {test_base['MAE']:.4f} / {test_base['MSE']:.4f}\n"
     )
 
-    results.append({
+    base_record = {
         "Tahap": "Baseline KNN",
         "Detail": f"All {len(feature_cols)} features + RobustScaler (K={N_NEIGHBORS})",
         "CV_5Fold_Train_RMSE": cv_rmse_base,
         "Test_RMSE": test_base["RMSE"],
         "Test_MAE": test_base["MAE"],
         "Test_MSE": test_base["MSE"],
-    })
+    }
+    summary_rows.append(base_record)
+    detail_rows.append({"Kategori": "Baseline", **base_record})
 
     # ------------------------------------------
     # 2. FEATURE SELECTION MANUAL + 5-FOLD CV
@@ -126,7 +129,24 @@ def main():
             scoring="neg_root_mean_squared_error",
             cv=cv,
         ).mean()
-        print(f"- {name} ({len(valid_cols)} fitur): 5-Fold CV RMSE = {cv_rmse:.4f}")
+
+        fs_pipe.fit(X_train[valid_cols], y_train)
+        test_m = compute_metrics(y_test, fs_pipe.predict(X_test[valid_cols]))
+
+        print(
+            f"- {name} ({len(valid_cols)} fitur): "
+            f"CV RMSE = {cv_rmse:.4f} | Test RMSE = {test_m['RMSE']:.4f}"
+        )
+
+        detail_rows.append({
+            "Kategori": "Feature Selection Candidate",
+            "Tahap": f"FS Candidate ({name})",
+            "Detail": f"Fitur: {', '.join(valid_cols)}",
+            "CV_5Fold_Train_RMSE": cv_rmse,
+            "Test_RMSE": test_m["RMSE"],
+            "Test_MAE": test_m["MAE"],
+            "Test_MSE": test_m["MSE"],
+        })
 
         if cv_rmse < best_fs_cv_rmse:
             best_fs_cv_rmse = cv_rmse
@@ -147,7 +167,7 @@ def main():
         f"{test_fs['RMSE']:.4f} / {test_fs['MAE']:.4f} / {test_fs['MSE']:.4f}\n"
     )
 
-    results.append({
+    summary_rows.append({
         "Tahap": f"Feature Selection Manual ({best_fs_name})",
         "Detail": f"Fitur: {', '.join(best_fs_cols)}",
         "CV_5Fold_Train_RMSE": best_fs_cv_rmse,
@@ -157,11 +177,13 @@ def main():
     })
 
     # ------------------------------------------
-    # 3. PCA + 5-FOLD CV + ROBUST SCALER
+    # 3. PCA + 5-FOLD CV + ROBUST SCALER (REDUKSI DIMENSI: 1 s/d fitur_awal - 1)
     # ------------------------------------------
     print("=== [3] PCA + ROBUST SCALER (5-FOLD CV DI TRAIN) ===")
     pca_records = []
-    for n_comp in range(1, X_train.shape[1] + 1):
+    max_reduced_comp = max(1, X_train.shape[1] - 1)
+
+    for n_comp in range(1, max_reduced_comp + 1):
         pca_pipe = Pipeline([
             ("scaler", RobustScaler()),
             ("pca", PCA(n_components=n_comp, random_state=RANDOM_STATE)),
@@ -174,11 +196,38 @@ def main():
             scoring="neg_root_mean_squared_error",
             cv=cv,
         ).mean()
-        pca_records.append({"n_components": n_comp, "CV_RMSE": cv_rmse})
-        print(f"- n_components = {n_comp}: 5-Fold CV RMSE = {cv_rmse:.4f}")
+
+        pca_pipe.fit(X_train, y_train)
+        test_m = compute_metrics(y_test, pca_pipe.predict(X_test))
+        exp_var = float(pca_pipe.named_steps["pca"].explained_variance_ratio_.sum())
+
+        row_data = {
+            "n_components": n_comp,
+            "Explained_Variance": exp_var,
+            "CV_5Fold_Train_RMSE": cv_rmse,
+            "Test_RMSE": test_m["RMSE"],
+            "Test_MAE": test_m["MAE"],
+            "Test_MSE": test_m["MSE"],
+        }
+        pca_records.append(row_data)
+
+        detail_rows.append({
+            "Kategori": "PCA Candidate",
+            "Tahap": f"PCA (n_components={n_comp})",
+            "Detail": f"RobustScaler + PCA({n_comp}), ExpVar={exp_var:.2%}",
+            "CV_5Fold_Train_RMSE": cv_rmse,
+            "Test_RMSE": test_m["RMSE"],
+            "Test_MAE": test_m["MAE"],
+            "Test_MSE": test_m["MSE"],
+        })
+
+        print(
+            f"- n_components = {n_comp} (ExpVar={exp_var:.2%}): "
+            f"CV RMSE = {cv_rmse:.4f} | Test RMSE = {test_m['RMSE']:.4f}"
+        )
 
     pca_df = pd.DataFrame(pca_records)
-    best_auto_comp = int(pca_df.sort_values("CV_RMSE").iloc[0]["n_components"])
+    best_auto_comp = int(pca_df.sort_values("CV_5Fold_Train_RMSE").iloc[0]["n_components"])
     chosen_comp = (
         FIXED_PCA_COMPONENTS if FIXED_PCA_COMPONENTS is not None else best_auto_comp
     )
@@ -193,14 +242,14 @@ def main():
     test_pca = compute_metrics(y_test, pred_pca)
 
     best_pca_cv_rmse = float(
-        pca_df.loc[pca_df["n_components"] == chosen_comp, "CV_RMSE"].iloc[0]
+        pca_df.loc[pca_df["n_components"] == chosen_comp, "CV_5Fold_Train_RMSE"].iloc[0]
     )
     explained_var = float(
         final_pca_pipe.named_steps["pca"].explained_variance_ratio_.sum()
     )
 
     print(
-        f"\nPCA Terpilih: n_components = {chosen_comp} "
+        f"\nPCA Terpilih (Reduksi Terbaik): n_components = {chosen_comp} "
         f"(Explained Variance = {explained_var:.2%})"
     )
     print(
@@ -208,7 +257,7 @@ def main():
         f"{test_pca['RMSE']:.4f} / {test_pca['MAE']:.4f} / {test_pca['MSE']:.4f}\n"
     )
 
-    results.append({
+    summary_rows.append({
         "Tahap": f"PCA + KNN (n_components={chosen_comp})",
         "Detail": f"RobustScaler + PCA({chosen_comp}), ExpVar={explained_var:.2%}",
         "CV_5Fold_Train_RMSE": best_pca_cv_rmse,
@@ -217,47 +266,37 @@ def main():
         "Test_MSE": test_pca["MSE"],
     })
 
-    # Pembanding tambahan PCA n_components=3 jika berbeda dari chosen_comp
-    if chosen_comp != COMPARE_PCA_COMPONENTS and COMPARE_PCA_COMPONENTS <= X_train.shape[1]:
-        pca3_pipe = Pipeline([
-            ("scaler", RobustScaler()),
-            ("pca", PCA(n_components=COMPARE_PCA_COMPONENTS, random_state=RANDOM_STATE)),
-            ("knn", KNeighborsRegressor(n_neighbors=N_NEIGHBORS)),
-        ])
-        cv_rmse_pca3 = -cross_val_score(
-            pca3_pipe,
-            X_train,
-            y_train,
-            scoring="neg_root_mean_squared_error",
-            cv=cv,
-        ).mean()
-        pca3_pipe.fit(X_train, y_train)
-        pred_pca3 = pca3_pipe.predict(X_test)
-        test_pca3 = compute_metrics(y_test, pred_pca3)
-        exp_var3 = float(pca3_pipe.named_steps["pca"].explained_variance_ratio_.sum())
-
-        results.append({
+    # Tambahkan pembanding PCA n_components=3 jika belum terpilih
+    if chosen_comp != COMPARE_PCA_COMPONENTS and COMPARE_PCA_COMPONENTS <= max_reduced_comp:
+        row_comp3 = pca_df.loc[pca_df["n_components"] == COMPARE_PCA_COMPONENTS].iloc[0]
+        summary_rows.append({
             "Tahap": f"PCA Pembanding (n_components={COMPARE_PCA_COMPONENTS})",
-            "Detail": f"RobustScaler + PCA({COMPARE_PCA_COMPONENTS}), ExpVar={exp_var3:.2%}",
-            "CV_5Fold_Train_RMSE": cv_rmse_pca3,
-            "Test_RMSE": test_pca3["RMSE"],
-            "Test_MAE": test_pca3["MAE"],
-            "Test_MSE": test_pca3["MSE"],
+            "Detail": f"RobustScaler + PCA({COMPARE_PCA_COMPONENTS}), ExpVar={row_comp3['Explained_Variance']:.2%}",
+            "CV_5Fold_Train_RMSE": float(row_comp3["CV_5Fold_Train_RMSE"]),
+            "Test_RMSE": float(row_comp3["Test_RMSE"]),
+            "Test_MAE": float(row_comp3["Test_MAE"]),
+            "Test_MSE": float(row_comp3["Test_MSE"]),
         })
 
     # ------------------------------------------
-    # 4. SIMPAN RINGKASAN HASIL
+    # 4. SIMPAN RINGKASAN & DETAIL EKSPERIMEN
     # ------------------------------------------
     out_dir = Path(__file__).resolve().parent.parent / "outputs"
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_csv = out_dir / "skenario1_ringkasan.csv"
 
-    summary_df = pd.DataFrame(results)
-    summary_df.to_csv(out_csv, index=False)
+    summary_csv = out_dir / "skenario1_ringkasan.csv"
+    detail_csv = out_dir / "skenario1_detail_eksperimen.csv"
+
+    summary_df = pd.DataFrame(summary_rows)
+    detail_df = pd.DataFrame(detail_rows)
+
+    summary_df.to_csv(summary_csv, index=False)
+    detail_df.to_csv(detail_csv, index=False)
 
     print("=== RINGKASAN AKHIR SKENARIO 1 ===")
     print(summary_df.to_string(index=False))
-    print(f"\nHasil tersimpan ke: {out_csv}")
+    print(f"\nRingkasan tersimpan ke : {summary_csv}")
+    print(f"Detail tersimpan ke    : {detail_csv}")
 
 
 if __name__ == "__main__":
